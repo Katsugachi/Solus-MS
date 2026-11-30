@@ -1,6 +1,6 @@
 // Solus MS offline mode service worker.
-// Registered from index.html only while Offline Mode is enabled in Settings;
-// turning the setting off unregisters it and deletes every cache below.
+// Registered from index.html while Offline Mode is enabled in Settings (on by
+// default); turning the setting off unregisters it and deletes every cache below.
 //
 // Games fall into two categories, both detected from the URL alone so new
 // games are picked up automatically:
@@ -70,12 +70,16 @@ self.addEventListener('message', (event) => {
             await self.clients.claim();
             for (const u of data.urls) {
                 try {
+                    if (!(await caches.has(SITE_CACHE))) return;
                     const url = new URL(u, SCOPE);
                     if (!url.href.startsWith(SCOPE)) continue;
                     if (await cache.match(url.href)) continue;
                     const res = await fetch(url.href);
-                    if (res.ok) await cache.put(url.href, res);
+                    if (res.ok && await caches.has(SITE_CACHE)) await cache.put(url.href, res);
                 } catch (e) {}
+            }
+            if (event.source && await caches.has(SITE_CACHE)) {
+                event.source.postMessage({ type: 'precached' });
             }
         })());
     }
@@ -256,6 +260,7 @@ async function revalidate(key, cacheName, cached, fetcher, sameOrigin) {
 
 // Point iframes at mirrored hosts through this worker so they can be cached
 async function rewriteDocument(res) {
+    if (!(await caches.has(SITE_CACHE))) return res;
     const type = res.headers.get('content-type') || '';
     if (!res.ok || !type.includes('text/html')) return res;
     const len = Number(res.headers.get('content-length') || 0);
