@@ -1,8 +1,11 @@
 # <img src="favicon.ico" height="30" style="vertical-align: -20%;"> &nbsp; Solus-MS 
 ### For Contributing Scroll
-## Hitting Rate Limits?
+
+### Hitting Rate Limits?
 Download Solus MS for local here:
 [Download Solus MS](https://github.com/Katsugachi/Solus-MS/releases/download/v4.0.5/Solus-MS-v4.0.5.html)
+
+### About
 An open source actively maintained launcher for various programs and games including Hollow Knight, Slope, Minecraft 26.3 etc... <br>
 Written entirely in html (The launcher, not the games) and serving games at local speeds offline <br>
 Opens games in a new tab, use `fn + f11` to full screen. <br>
