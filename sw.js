@@ -357,51 +357,43 @@ function unityIdbfsMigrateShim(MP) {
     }
     if (!pairs.length) return;
 
-    const run = () => {
-        let req;
-        try { req = idb.open('/idbfs'); } catch (e) { return; }
-        req.onerror = () => {};
-        req.onsuccess = () => {
-            const db = req.result;
-            db.onversionchange = () => db.close();
-            if (!db.objectStoreNames.contains('FILE_DATA')) {
-                db.close();
-                return;
-            }
-            try {
-                const tx = db.transaction('FILE_DATA', 'readwrite');
-                const store = tx.objectStore('FILE_DATA');
-                const keysReq = store.getAllKeys();
-                keysReq.onsuccess = () => {
-                    const keys = keysReq.result || [];
-                    for (let i = 0; i < pairs.length; i++) {
-                        const oldPrefix = '/idbfs/' + pairs[i][0];
-                        const newPrefix = '/idbfs/' + pairs[i][1];
-                        const srcKeys = keys.filter((k) => typeof k === 'string' && (k === oldPrefix || k.startsWith(oldPrefix + '/')));
-                        if (!srcKeys.some((k) => k.startsWith(oldPrefix + '/'))) continue;
-                        if (keys.some((k) => typeof k === 'string' && k.startsWith(newPrefix + '/'))) continue;
-                        srcKeys.forEach((k) => {
-                            const destKey = newPrefix + k.slice(oldPrefix.length);
-                            const getReq = store.get(k);
-                            getReq.onsuccess = () => {
-                                if (getReq.result !== undefined) store.put(getReq.result, destKey);
-                            };
-                        });
-                    }
-                };
-                tx.oncomplete = () => db.close();
-                tx.onerror = tx.onabort = () => db.close();
-            } catch (e) { db.close(); }
-        };
+    // Open /idbfs synchronously before any game script runs so our readwrite
+    // transaction on FILE_DATA is queued ahead of Unity's FS.syncfs(true) read.
+    let req;
+    try { req = idb.open('/idbfs'); } catch (e) { return; }
+    req.onerror = () => {};
+    req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => db.close();
+        if (!db.objectStoreNames.contains('FILE_DATA')) {
+            db.close();
+            return;
+        }
+        try {
+            const tx = db.transaction('FILE_DATA', 'readwrite');
+            const store = tx.objectStore('FILE_DATA');
+            const keysReq = store.getAllKeys();
+            keysReq.onsuccess = () => {
+                const keys = keysReq.result || [];
+                for (let i = 0; i < pairs.length; i++) {
+                    const oldPrefix = '/idbfs/' + pairs[i][0];
+                    const newPrefix = '/idbfs/' + pairs[i][1];
+                    const srcKeys = keys.filter((k) => typeof k === 'string' && (k === oldPrefix || k.startsWith(oldPrefix + '/')));
+                    if (!srcKeys.some((k) => k.startsWith(oldPrefix + '/'))) continue;
+                    if (keys.some((k) => typeof k === 'string' && k.startsWith(newPrefix + '/'))) continue;
+                    srcKeys.forEach((k) => {
+                        const destKey = newPrefix + k.slice(oldPrefix.length);
+                        const getReq = store.get(k);
+                        getReq.onsuccess = () => {
+                            if (getReq.result !== undefined) store.put(getReq.result, destKey);
+                        };
+                    });
+                }
+            };
+            tx.oncomplete = () => db.close();
+            tx.onerror = tx.onabort = () => db.close();
+        } catch (e) { db.close(); }
     };
-
-    if (idb.databases) {
-        idb.databases().then((dbs) => {
-            if (dbs.some((d) => d.name === '/idbfs')) run();
-        }).catch(() => {});
-    } else {
-        run();
-    }
 }
 
 // Browsers do not send synchronous XHRs through a service worker, so games
