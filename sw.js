@@ -361,6 +361,9 @@ function unityIdbfsMigrateShim(MP) {
     // transaction on FILE_DATA is queued ahead of Unity's FS.syncfs(true) read.
     let req;
     try { req = idb.open('/idbfs'); } catch (e) { return; }
+    req.onupgradeneeded = (e) => {
+        if (e.oldVersion === 0) e.target.transaction.abort();
+    };
     req.onerror = () => {};
     req.onsuccess = () => {
         const db = req.result;
