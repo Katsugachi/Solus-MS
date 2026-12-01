@@ -2,7 +2,7 @@
 ### For Contributing Scroll
 
 ### Hitting Rate Limits?
-Download Solus MS for local here:
+Run Solus MS mini on your laptop:
 [Download Solus MS](https://github.com/Katsugachi/Solus-MS/releases/download/v4.0.5/Solus-MS-v4.0.5.html)
 
 ### About
