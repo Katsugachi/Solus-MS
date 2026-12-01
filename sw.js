@@ -1,6 +1,6 @@
 // Solus MS offline mode service worker.
-// Registered from index.html only while Offline Mode is enabled in Settings;
-// turning the setting off unregisters it and deletes every cache below.
+// Registered from index.html while Offline Mode is enabled in Settings (on by
+// default); turning the setting off unregisters it and deletes every cache below.
 //
 // Games fall into two categories, both detected from the URL alone so new
 // games are picked up automatically:
@@ -70,12 +70,16 @@ self.addEventListener('message', (event) => {
             await self.clients.claim();
             for (const u of data.urls) {
                 try {
+                    if (!(await caches.has(SITE_CACHE))) return;
                     const url = new URL(u, SCOPE);
                     if (!url.href.startsWith(SCOPE)) continue;
                     if (await cache.match(url.href)) continue;
                     const res = await fetch(url.href);
-                    if (res.ok) await cache.put(url.href, res);
+                    if (res.ok && await caches.has(SITE_CACHE)) await cache.put(url.href, res);
                 } catch (e) {}
+            }
+            if (event.source && await caches.has(SITE_CACHE)) {
+                event.source.postMessage({ type: 'precached' });
             }
         })());
     }
@@ -256,6 +260,7 @@ async function revalidate(key, cacheName, cached, fetcher, sameOrigin) {
 
 // Point iframes at mirrored hosts through this worker so they can be cached
 async function rewriteDocument(res) {
+    if (!(await caches.has(SITE_CACHE))) return res;
     const type = res.headers.get('content-type') || '';
     if (!res.ok || !type.includes('text/html')) return res;
     const len = Number(res.headers.get('content-length') || 0);
@@ -271,8 +276,127 @@ async function rewriteDocument(res) {
         } catch (e) { return m; }
     });
     const head = out.match(/<head\b[^>]*>/i);
-    out = head ? out.replace(head[0], head[0] + SYNC_XHR_SHIM) : SYNC_XHR_SHIM + out;
+    out = head ? out.replace(head[0], () => head[0] + PAGE_SHIM) : PAGE_SHIM + out;
     return new Response(out, { status: res.status, statusText: res.statusText, headers: cleanHeaders(res.headers) });
+}
+
+// Unity WebGL keys its IndexedDB (/idbfs) save directory by an MD5 hash of the
+// page URL. When Offline Mode mirrors a same-origin game (e.g. Rain World or
+// Hollow Knight on katsugachi.github.io) under __mirror/, the URL changes so
+// existing saves would otherwise sit orphaned under the old hash. Copy them
+// into the mirrored hash directory once before Unity mounts /idbfs, leaving
+// the original keys intact in case Offline Mode is later turned off.
+function unityIdbfsMigrateShim(MP) {
+    let idb;
+    try { idb = window.indexedDB; } catch (e) { return; }
+    if (window.__solusIdbfsMigrated || !idb || !location.href.startsWith(MP)) return;
+    window.__solusIdbfsMigrated = true;
+    const upstream = 'https://' + location.href.slice(MP.length);
+    let curUrl, upUrl;
+    try { curUrl = new URL(location.href); upUrl = new URL(upstream); } catch (e) { return; }
+    if (upUrl.origin !== curUrl.origin) return;
+
+    const md5 = (str) => {
+        const bytes = new TextEncoder().encode(str);
+        const len = bytes.length;
+        const n = (((len + 8) >>> 6) + 1) << 4;
+        const w = new Uint32Array(n);
+        for (let i = 0; i < len; i++) w[i >> 2] |= bytes[i] << ((i & 3) << 3);
+        w[len >> 2] |= 0x80 << ((len & 3) << 3);
+        w[n - 2] = (len << 3) >>> 0;
+        w[n - 1] = len >>> 29;
+        const s = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+            5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+        ];
+        const k = new Uint32Array(64);
+        for (let i = 0; i < 64; i++) k[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+        let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+        for (let i = 0; i < n; i += 16) {
+            let a = a0, b = b0, c = c0, d = d0;
+            for (let j = 0; j < 64; j++) {
+                let f, g;
+                if (j < 16) { f = (b & c) | (~b & d); g = j; }
+                else if (j < 32) { f = (d & b) | (~d & c); g = (5 * j + 1) & 15; }
+                else if (j < 48) { f = b ^ c ^ d; g = (3 * j + 5) & 15; }
+                else { f = c ^ (b | ~d); g = (7 * j) & 15; }
+                const tmp = d;
+                d = c;
+                c = b;
+                const x = (a + f + k[j] + w[i + g]) >>> 0;
+                b = (b + ((x << s[j]) | (x >>> (32 - s[j])))) >>> 0;
+                a = tmp;
+            }
+            a0 = (a0 + a) >>> 0;
+            b0 = (b0 + b) >>> 0;
+            c0 = (c0 + c) >>> 0;
+            d0 = (d0 + d) >>> 0;
+        }
+        return [a0, b0, c0, d0].map((v) => {
+            let h = '';
+            for (let i = 0; i < 4; i++) h += ((v >>> (i * 8)) & 255).toString(16).padStart(2, '0');
+            return h;
+        }).join('');
+    };
+
+    const variants = (u) => {
+        const clean = u.origin + u.pathname;
+        const slash = clean.lastIndexOf('/');
+        return [clean, clean.slice(0, slash), clean.slice(0, slash + 1)];
+    };
+    const upVars = variants(upUrl), curVars = variants(curUrl);
+    const pairs = [];
+    const seen = new Set();
+    for (let i = 0; i < upVars.length; i++) {
+        if (upVars[i] === curVars[i]) continue;
+        const oldH = md5(upVars[i]), newH = md5(curVars[i]);
+        const sig = oldH + '>' + newH;
+        if (oldH !== newH && !seen.has(sig)) { seen.add(sig); pairs.push([oldH, newH]); }
+    }
+    if (!pairs.length) return;
+
+    // Open /idbfs synchronously before any game script runs so our readwrite
+    // transaction on FILE_DATA is queued ahead of Unity's FS.syncfs(true) read.
+    let req;
+    try { req = idb.open('/idbfs'); } catch (e) { return; }
+    req.onupgradeneeded = (e) => {
+        if (e.oldVersion === 0) e.target.transaction.abort();
+    };
+    req.onerror = () => {};
+    req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => db.close();
+        if (!db.objectStoreNames.contains('FILE_DATA')) {
+            db.close();
+            return;
+        }
+        try {
+            const tx = db.transaction('FILE_DATA', 'readwrite');
+            const store = tx.objectStore('FILE_DATA');
+            const keysReq = store.getAllKeys();
+            keysReq.onsuccess = () => {
+                const keys = keysReq.result || [];
+                for (let i = 0; i < pairs.length; i++) {
+                    const oldPrefix = '/idbfs/' + pairs[i][0];
+                    const newPrefix = '/idbfs/' + pairs[i][1];
+                    const srcKeys = keys.filter((k) => typeof k === 'string' && (k === oldPrefix || k.startsWith(oldPrefix + '/')));
+                    if (!srcKeys.some((k) => k.startsWith(oldPrefix + '/'))) continue;
+                    if (keys.some((k) => typeof k === 'string' && k.startsWith(newPrefix + '/'))) continue;
+                    srcKeys.forEach((k) => {
+                        const destKey = newPrefix + k.slice(oldPrefix.length);
+                        const getReq = store.get(k);
+                        getReq.onsuccess = () => {
+                            if (getReq.result !== undefined) store.put(getReq.result, destKey);
+                        };
+                    });
+                }
+            };
+            tx.oncomplete = () => db.close();
+            tx.onerror = tx.onabort = () => db.close();
+        } catch (e) { db.close(); }
+    };
 }
 
 // Browsers do not send synchronous XHRs through a service worker, so games
@@ -358,8 +482,8 @@ function syncXhrShim(MP, GC, SC) {
         return send.call(this);
     };
 }
-const SYNC_XHR_SHIM = '<script>(' + syncXhrShim + ')(' +
-    [MIRROR_PREFIX, GAME_CACHE, SITE_CACHE].map(v => JSON.stringify(v)).join(',') + ')</script>';
+const PAGE_SHIM = '<script>(' + unityIdbfsMigrateShim + ')(' + JSON.stringify(MIRROR_PREFIX) + ');(' +
+    syncXhrShim + ')(' + [MIRROR_PREFIX, GAME_CACHE, SITE_CACHE].map(v => JSON.stringify(v)).join(',') + ')</script>';
 
 function cleanHeaders(headers) {
     const h = new Headers(headers);

@@ -1432,14 +1432,14 @@
                         <div style="font-size:0.78rem; opacity:0.55; margin-top:2px;">Caches the site and every game you open so they load faster and work without internet</div>
                     </div>
                     <label class="switch">
-                        <input type="checkbox" id="offline-mode-toggle">
+                        <input type="checkbox" id="offline-mode-toggle" checked>
                         <span class="slider"></span>
                     </label>
                 </div>
                 <div class="setting-item">
                     <div>
                         <span>Cached Data</span>
-                        <div id="offline-usage" style="font-size:0.78rem; opacity:0.55; margin-top:2px;">Offline Mode is off</div>
+                        <div id="offline-usage" style="font-size:0.78rem; opacity:0.55; margin-top:2px;">Offline Mode is on</div>
                     </div>
                     <button class="launch-btn" id="offline-clear-btn" style="width:160px; padding:8px; flex-shrink:0;">Clear Cache</button>
                 </div>
@@ -1708,7 +1708,8 @@
             card.className = 'game-card';
             const safeName = esc(game.name);
             const coverStyle = game.cover ? `background-image: url('${esc(game.cover)}');` : '';
-            let launchUrl = isCustom ? blobUrlFor(game) : offlineLaunchUrl(game.url);
+            const initialLaunchUrl = isCustom ? blobUrlFor(game) : offlineLaunchUrl(game.url);
+            const rawUrlAttr = isCustom ? '' : ` data-raw-url="${esc(game.url)}"`;
 
             // === PREVIEW GAME: Ink & Brine (begin) ===
             const isPreview = !!game.preview;
@@ -1723,7 +1724,7 @@
                 <div class="game-info">
                     <h3>${safeName}</h3>
                     <div class="action-group">
-                        <a href="${esc(launchUrl)}" class="${btnClass}" data-game-url="${esc(launchUrl)}" target="_blank" rel="noopener noreferrer">${btnLabel}</a>
+                        <a href="${esc(initialLaunchUrl)}" class="${btnClass}" data-game-url="${esc(initialLaunchUrl)}"${rawUrlAttr} target="_blank" rel="noopener noreferrer">${btnLabel}</a>
                         ${isCustom ? `<button class="launch-btn delete-btn" data-game-id="${esc(game.id)}" style="flex-grow: 0.5;">Delete</button>` : ''}
                     </div>
                 </div>
@@ -1748,6 +1749,7 @@
             // which keeps the preview interception a one-line change above.
             // === PREVIEW GAME: Ink & Brine (end) ===
             function launchGame() {
+                const launchUrl = isCustom ? blobUrlFor(game) : offlineLaunchUrl(game.url);
                 // --- Stats: record launch timestamp ---
                 const statsKey = isCustom ? `solus_stats_custom_${game.id}` : `solus_stats_static_${game.name}`;
                 // Corrupted stats (manual edit, partial import) must not crash
@@ -1997,7 +1999,7 @@
 
             const config = {
                 'library': { page: libraryPage, nav: navLibrary, text: 'Game Library', action: loadGames },
-                'settings': { page: settingsPage, nav: navSettings, text: 'Application Settings' },
+                'settings': { page: settingsPage, nav: navSettings, text: 'Application Settings', action: updateOfflineUsage },
                 'about': { page: aboutPage, nav: navAbout, text: 'About Solus MS' },
                 'add-game': { page: addGamePage, nav: navAddGame, text: 'Add New Game' },
                 'stats': { page: statsPage, nav: navStats, text: 'Stats', action: renderStats }
@@ -2486,27 +2488,48 @@
         };
 
         // Offline Mode: a service worker (sw.js) caches the site and every game
-        // that is opened. The worker only exists while the setting is on;
-        // turning it off unregisters it and deletes its caches.
+        // that is opened. Enabled by default; turning it off unregisters the
+        // worker and deletes its caches.
         const offlineSupported = 'serviceWorker' in navigator && 'caches' in window && window.isSecureContext;
+        function isOfflineModeEnabled() {
+            return localStorage.getItem('solus_offlineMode') !== 'false';
+        }
         document.getElementById('offline-mode-toggle').onchange = async function() {
-            localStorage.setItem('solus_offlineMode', this.checked);
-            if (!this.checked) await clearOfflineCache();
-            syncOfflineMode();
+            localStorage.setItem('solus_offlineMode', String(this.checked));
+            await syncOfflineMode();
         };
         document.getElementById('offline-clear-btn').onclick = async function() {
             if (!confirm('Delete all cached games and site files? Game saves are not affected.')) return;
             await clearOfflineCache();
-            syncOfflineMode();
+            await syncOfflineMode();
         };
 
         // Games linked straight to a mirrorable page (see MIRROR_ORIGINS in
         // sw.js) open through the worker's mirror so they get cached too
         function offlineLaunchUrl(url) {
+            if (!isOfflineModeEnabled()) return url;
             if (!('serviceWorker' in navigator) || !navigator.serviceWorker.controller) return url;
             if (!['https://katsugachi.github.io/', 'https://raw.githack.com/Katsugachi/'].some(p => url.startsWith(p))) return url;
             const u = new URL(url);
             return new URL('__mirror/' + u.host + u.pathname + u.search + u.hash, location.href).href;
+        }
+
+        function refreshOfflineLaunchUrls() {
+            document.querySelectorAll('#game-library-grid a.launch-btn[data-raw-url]').forEach((a) => {
+                const u = offlineLaunchUrl(a.dataset.rawUrl);
+                a.href = u;
+                a.dataset.gameUrl = u;
+            });
+        }
+
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.addEventListener('controllerchange', () => {
+                refreshOfflineLaunchUrls();
+                updateOfflineUsage();
+            });
+            navigator.serviceWorker.addEventListener('message', (e) => {
+                if (e.data && e.data.type === 'precached') updateOfflineUsage();
+            });
         }
 
         async function clearOfflineCache() {
@@ -2524,21 +2547,24 @@
         async function updateOfflineUsage() {
             const el = document.getElementById('offline-usage');
             if (!offlineSupported) { el.textContent = 'Not supported in this browser'; return; }
-            const on = localStorage.getItem('solus_offlineMode') === 'true';
+            const on = isOfflineModeEnabled();
             if (!on) { el.textContent = 'Offline Mode is off'; return; }
             let used = 0;
             try {
                 const est = await navigator.storage.estimate();
                 used = (est.usageDetails && est.usageDetails.caches) || est.usage || 0;
             } catch (e) {}
+            if (!isOfflineModeEnabled()) { el.textContent = 'Offline Mode is off'; return; }
             el.textContent = 'Offline Mode is on' + (used ? ` - ${formatBytes(used)} cached` : ' - nothing cached yet');
         }
 
         // Applies the saved setting: registers or removes the worker. Called on
         // load, on toggle and after a backup import.
+        let offlineSyncSeq = 0;
         async function syncOfflineMode() {
+            const seq = ++offlineSyncSeq;
             const toggle = document.getElementById('offline-mode-toggle');
-            const on = localStorage.getItem('solus_offlineMode') === 'true';
+            const on = isOfflineModeEnabled();
             toggle.checked = on && offlineSupported;
             toggle.disabled = !offlineSupported;
             updateOfflineUsage();
@@ -2546,24 +2572,42 @@
             try {
                 if (on) {
                     const reg = await navigator.serviceWorker.register('sw.js', { scope: './', updateViaCache: 'none' });
+                    if (!isOfflineModeEnabled()) {
+                        await reg.unregister();
+                        await clearOfflineCache();
+                        return;
+                    }
+                    if (seq !== offlineSyncSeq) return;
                     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
                     const worker = reg.active || reg.waiting || reg.installing;
-                    const sendPrecache = (w) => w.postMessage({
-                        type: 'precache',
-                        urls: ['./', 'favicon.ico'].concat(staticGames.map(g => g.cover).filter(Boolean))
-                    });
+                    const sendPrecache = (w) => {
+                        if (seq !== offlineSyncSeq || !isOfflineModeEnabled()) return;
+                        w.postMessage({
+                            type: 'precache',
+                            urls: ['./', 'favicon.ico'].concat(staticGames.map(g => g.cover).filter(Boolean))
+                        });
+                    };
                     if (worker && worker.state === 'activated') sendPrecache(worker);
                     else if (worker) worker.addEventListener('statechange', function onState() {
                         if (worker.state === 'activated') { worker.removeEventListener('statechange', onState); sendPrecache(worker); }
                     });
                 } else {
+                    await clearOfflineCache();
+                    if (seq !== offlineSyncSeq || isOfflineModeEnabled()) return;
                     const regs = await navigator.serviceWorker.getRegistrations();
-                    await Promise.all(regs.filter(r => r.active && /\/sw\.js$/.test(r.active.scriptURL)).map(r => r.unregister()));
+                    if (seq !== offlineSyncSeq || isOfflineModeEnabled()) return;
+                    await Promise.all(regs.filter(r => {
+                        const w = r.active || r.waiting || r.installing;
+                        return w && /\/sw\.js$/.test(w.scriptURL);
+                    }).map(r => r.unregister()));
                 }
             } catch (e) {
                 console.warn('Offline Mode:', e);
             }
-            updateOfflineUsage();
+            if (seq === offlineSyncSeq) {
+                refreshOfflineLaunchUrls();
+                updateOfflineUsage();
+            }
         }
        
         // Panic Key Implementation
