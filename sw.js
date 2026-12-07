@@ -668,11 +668,12 @@ async function updateCachedGames() {
     });
 
     async function worker() {
-        while (cursor < keys.length) {
+        while (true) {
             if (!self.navigator.onLine || !(await caches.has(SITE_CACHE))) {
                 aborted = true;
                 return;
             }
+            if (cursor >= keys.length) return;
             const req = keys[cursor++];
             const outcome = await checkAndUpdateEntry(gameCache, req);
             checked++;
