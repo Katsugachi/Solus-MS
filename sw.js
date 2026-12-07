@@ -598,6 +598,7 @@ async function checkAndUpdateEntry(gameCache, req) {
 
     let needsFetch = false;
     let fetchCacheMode = 'no-store';
+    let verifyBody = false;
 
     if (headRes.ok) {
         const newEtag = headRes.headers.get('etag');
@@ -607,15 +608,20 @@ async function checkAndUpdateEntry(gameCache, req) {
             needsFetch = etag !== newEtag;
         } else if (lastMod && newLastMod) {
             needsFetch = lastMod !== newLastMod || (Boolean(cachedLen && newLen) && cachedLen !== newLen);
-        } else if (cachedLen && newLen) {
-            needsFetch = cachedLen !== newLen;
+        } else if (cachedLen && newLen && cachedLen !== newLen) {
+            needsFetch = true;
         } else {
+            // No CORS-exposed ETag or Last-Modified (e.g. raw.githubusercontent.com
+            // split chunks): let the browser HTTP cache revalidate via cache: 'no-cache'
+            // and compare bytes so same-size patches are detected accurately.
             needsFetch = true;
             fetchCacheMode = 'no-cache';
+            verifyBody = true;
         }
     } else if (headRes.status === 405) {
         needsFetch = true;
         fetchCacheMode = 'no-cache';
+        verifyBody = true;
     } else {
         return 'failed';
     }
@@ -629,8 +635,27 @@ async function checkAndUpdateEntry(gameCache, req) {
         return 'failed';
     }
     if (!res || !res.ok || res.redirected) return 'failed';
+    if (verifyBody) {
+        try {
+            const [oldBuf, newBuf] = await Promise.all([
+                cached.clone().arrayBuffer(),
+                res.clone().arrayBuffer()
+            ]);
+            if (buffersEqual(oldBuf, newBuf)) return 'unchanged';
+        } catch (e) {}
+    }
     await putSafe(GAME_CACHE, req, res);
     return 'updated';
+}
+
+function buffersEqual(a, b) {
+    if (a.byteLength !== b.byteLength) return false;
+    const va = new Uint8Array(a);
+    const vb = new Uint8Array(b);
+    for (let i = 0; i < va.length; i++) {
+        if (va[i] !== vb[i]) return false;
+    }
+    return true;
 }
 
 async function updateCachedGames() {
