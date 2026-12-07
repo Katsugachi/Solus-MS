@@ -552,15 +552,9 @@ async function checkAndUpdateEntry(gameCache, req) {
 
     const sameOrigin = url.origin === self.location.origin;
 
-    if (cached.type === 'opaque') {
-        try {
-            const res = await fetchWithRetry(urlStr, { mode: 'no-cors', credentials: 'omit', cache: 'no-cache' });
-            if (cacheable(res)) await putSafe(GAME_CACHE, req, res);
-            return 'unchanged';
-        } catch (e) {
-            return 'failed';
-        }
-    }
+    // Opaque responses hide HTTP status (errors look like status 0), so
+    // re-fetching with no-cors could overwrite a working file with a CDN 5xx.
+    if (cached.type === 'opaque') return 'skipped';
 
     const etag = cached.headers.get('etag');
     const lastMod = cached.headers.get('last-modified');
