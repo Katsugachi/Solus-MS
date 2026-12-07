@@ -339,6 +339,14 @@
             background-color: var(--accent-hover);
             box-shadow: 0 0 10px var(--accent-blue);
         }
+
+        .launch-btn:disabled,
+        .launch-btn:disabled:hover {
+            opacity: 0.5;
+            cursor: not-allowed;
+            background-color: var(--accent-blue);
+            box-shadow: none;
+        }
        
         .delete-btn {
             background-color: #dc3545;
@@ -1438,6 +1446,13 @@
                 </div>
                 <div class="setting-item">
                     <div>
+                        <span>Update Cached Games</span>
+                        <div id="offline-update-status" style="font-size:0.78rem; opacity:0.55; margin-top:2px;">Enable Offline Mode to check for game updates</div>
+                    </div>
+                    <button class="launch-btn" id="offline-update-btn" style="width:160px; padding:8px; flex-shrink:0;" disabled>Update All Games</button>
+                </div>
+                <div class="setting-item">
+                    <div>
                         <span>Cached Data</span>
                         <div id="offline-usage" style="font-size:0.78rem; opacity:0.55; margin-top:2px;">Offline Mode is off</div>
                     </div>
@@ -2390,7 +2405,7 @@
             panicUrl = shownPanicUrl;
 
             applyTheme(localStorage.getItem('solus_theme'));
-            syncOfflineMode();
+            syncOfflineMode({ checkUpdates: true });
         }
 
         tabNameInput.oninput = (e) => {
@@ -2489,15 +2504,34 @@
         // that is opened. The worker only exists while the setting is on;
         // turning it off unregisters it and deletes its caches.
         const offlineSupported = 'serviceWorker' in navigator && 'caches' in window && window.isSecureContext;
+        const OFFLINE_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+        const OFFLINE_LAST_CHECK_KEY = 'solus_offlineLastUpdateCheck';
+        const OFFLINE_LAST_SUMMARY_KEY = 'solus_offlineLastUpdateSummary';
+        let offlineUpdateRunning = false;
+        let offlineUpdateLiveText = '';
+
         document.getElementById('offline-mode-toggle').onchange = async function() {
             localStorage.setItem('solus_offlineMode', this.checked);
-            if (!this.checked) await clearOfflineCache();
+            if (!this.checked) {
+                offlineUpdateRunning = false;
+                offlineUpdateLiveText = '';
+                localStorage.removeItem(OFFLINE_LAST_CHECK_KEY);
+                localStorage.removeItem(OFFLINE_LAST_SUMMARY_KEY);
+                await clearOfflineCache();
+            }
             syncOfflineMode();
         };
         document.getElementById('offline-clear-btn').onclick = async function() {
             if (!confirm('Delete all cached games and site files? Game saves are not affected.')) return;
+            offlineUpdateRunning = false;
+            offlineUpdateLiveText = '';
+            localStorage.removeItem(OFFLINE_LAST_CHECK_KEY);
+            localStorage.removeItem(OFFLINE_LAST_SUMMARY_KEY);
             await clearOfflineCache();
             syncOfflineMode();
+        };
+        document.getElementById('offline-update-btn').onclick = function() {
+            triggerOfflineGameUpdate({ silent: false });
         };
 
         // Games linked straight to a mirrorable page (see MIRROR_ORIGINS in
@@ -2521,6 +2555,144 @@
             return Math.max(0.1, b / 1024 ** 2).toFixed(1) + ' MB';
         }
 
+        function formatRelativeTime(ts) {
+            const diff = Math.max(0, Date.now() - ts);
+            if (diff < 60 * 1000) return 'just now';
+            if (diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + 'm ago';
+            if (diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + 'h ago';
+            return new Date(ts).toLocaleDateString();
+        }
+
+        function updateOfflineUpdateUI() {
+            const btn = document.getElementById('offline-update-btn');
+            const statusEl = document.getElementById('offline-update-status');
+            if (!btn || !statusEl) return;
+            if (!offlineSupported) {
+                btn.disabled = true;
+                btn.textContent = 'Update All Games';
+                statusEl.textContent = 'Not supported in this browser';
+                return;
+            }
+            const on = localStorage.getItem('solus_offlineMode') === 'true';
+            if (!on) {
+                btn.disabled = true;
+                btn.textContent = 'Update All Games';
+                statusEl.textContent = 'Enable Offline Mode to check for game updates';
+                return;
+            }
+            if (offlineUpdateRunning) {
+                btn.disabled = true;
+                btn.textContent = 'Checking...';
+                statusEl.textContent = offlineUpdateLiveText || 'Checking cached games for updates...';
+                return;
+            }
+            btn.disabled = false;
+            btn.textContent = 'Update All Games';
+            if (offlineUpdateLiveText) {
+                statusEl.textContent = offlineUpdateLiveText;
+                return;
+            }
+            let summary = null;
+            try { summary = JSON.parse(localStorage.getItem(OFFLINE_LAST_SUMMARY_KEY) || 'null'); } catch (e) {}
+            if (summary && summary.at) {
+                const when = formatRelativeTime(summary.at);
+                if (!summary.total) {
+                    statusEl.textContent = `No cached games yet — open a game first (checked ${when})`;
+                } else if (summary.updated > 0) {
+                    const noun = summary.updated === 1 ? 'file' : 'files';
+                    statusEl.textContent = `Updated ${summary.updated} ${noun} (${summary.checked} checked) · ${when}`;
+                } else if (summary.failed > 0 && summary.failed === summary.checked) {
+                    statusEl.textContent = `Update check could not reach game servers · ${when}`;
+                } else {
+                    statusEl.textContent = `All games up to date (${summary.checked} checked) · ${when}`;
+                }
+            } else {
+                statusEl.textContent = 'Checks cached games for patches once a day automatically';
+            }
+        }
+
+        async function triggerOfflineGameUpdate({ silent = false, worker = null } = {}) {
+            if (!offlineSupported) return;
+            const on = localStorage.getItem('solus_offlineMode') === 'true';
+            if (!on) return;
+            if (!navigator.onLine) {
+                if (!silent) {
+                    offlineUpdateLiveText = 'You are offline — connect to the internet to check for updates';
+                    updateOfflineUpdateUI();
+                }
+                return;
+            }
+            if (offlineUpdateRunning) return;
+            try {
+                let targetWorker = worker;
+                if (!targetWorker) {
+                    let reg = await navigator.serviceWorker.getRegistration('./');
+                    if (!reg) reg = await navigator.serviceWorker.register('sw.js', { scope: './', updateViaCache: 'none' });
+                    if (!silent) reg.update().catch(() => {});
+                    targetWorker = reg.active;
+                    if (!targetWorker) {
+                        const readyReg = await navigator.serviceWorker.ready;
+                        targetWorker = readyReg.active;
+                    }
+                }
+                if (!targetWorker) return;
+                offlineUpdateRunning = true;
+                offlineUpdateLiveText = 'Checking cached games for updates...';
+                updateOfflineUpdateUI();
+                targetWorker.postMessage({ type: 'update-games', silent });
+            } catch (e) {
+                offlineUpdateRunning = false;
+                if (!silent) offlineUpdateLiveText = 'Could not start update check';
+                updateOfflineUpdateUI();
+            }
+        }
+
+        function maybeRunDailyOfflineUpdate(worker) {
+            if (!offlineSupported || !navigator.onLine) return;
+            if (localStorage.getItem('solus_offlineMode') !== 'true') return;
+            const lastCheck = Number(localStorage.getItem(OFFLINE_LAST_CHECK_KEY) || 0);
+            if (!lastCheck || Date.now() - lastCheck >= OFFLINE_UPDATE_INTERVAL_MS) {
+                triggerOfflineGameUpdate({ silent: true, worker });
+            }
+        }
+
+        if (offlineSupported) {
+            navigator.serviceWorker.addEventListener('message', (event) => {
+                const data = event.data || {};
+                if (data.type === 'update-games-progress') {
+                    offlineUpdateRunning = true;
+                    const updatedPart = data.updated ? ` · ${data.updated} updated` : '';
+                    offlineUpdateLiveText = `Checking for updates... (${data.checked} / ${data.total} files${updatedPart})`;
+                    updateOfflineUpdateUI();
+                } else if (data.type === 'update-games-done') {
+                    offlineUpdateRunning = false;
+                    if (data.offline) {
+                        offlineUpdateLiveText = data.silent ? '' : 'You are offline — connect to the internet to check for updates';
+                    } else if (data.aborted) {
+                        offlineUpdateLiveText = '';
+                    } else {
+                        const now = Date.now();
+                        const allFailed = data.total > 0 && data.failed === data.checked;
+                        if (data.total > 0 && !allFailed) {
+                            localStorage.setItem(OFFLINE_LAST_CHECK_KEY, String(now));
+                        }
+                        if (!data.silent || data.total > 0) {
+                            localStorage.setItem(OFFLINE_LAST_SUMMARY_KEY, JSON.stringify({
+                                at: now,
+                                total: data.total,
+                                checked: data.checked,
+                                updated: data.updated,
+                                failed: data.failed
+                            }));
+                        }
+                        offlineUpdateLiveText = '';
+                    }
+                    updateOfflineUpdateUI();
+                    updateOfflineUsage();
+                }
+            });
+        }
+
         async function updateOfflineUsage() {
             const el = document.getElementById('offline-usage');
             if (!offlineSupported) { el.textContent = 'Not supported in this browser'; return; }
@@ -2536,25 +2708,29 @@
 
         // Applies the saved setting: registers or removes the worker. Called on
         // load, on toggle and after a backup import.
-        async function syncOfflineMode() {
+        async function syncOfflineMode({ checkUpdates = false } = {}) {
             const toggle = document.getElementById('offline-mode-toggle');
             const on = localStorage.getItem('solus_offlineMode') === 'true';
             toggle.checked = on && offlineSupported;
             toggle.disabled = !offlineSupported;
             updateOfflineUsage();
+            updateOfflineUpdateUI();
             if (!offlineSupported) return;
             try {
                 if (on) {
                     const reg = await navigator.serviceWorker.register('sw.js', { scope: './', updateViaCache: 'none' });
                     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
                     const worker = reg.active || reg.waiting || reg.installing;
-                    const sendPrecache = (w) => w.postMessage({
-                        type: 'precache',
-                        urls: ['./', 'favicon.ico'].concat(staticGames.map(g => g.cover).filter(Boolean))
-                    });
-                    if (worker && worker.state === 'activated') sendPrecache(worker);
+                    const onActivated = (w) => {
+                        w.postMessage({
+                            type: 'precache',
+                            urls: ['./', 'favicon.ico'].concat(staticGames.map(g => g.cover).filter(Boolean))
+                        });
+                        if (checkUpdates) maybeRunDailyOfflineUpdate(w);
+                    };
+                    if (worker && worker.state === 'activated') onActivated(worker);
                     else if (worker) worker.addEventListener('statechange', function onState() {
-                        if (worker.state === 'activated') { worker.removeEventListener('statechange', onState); sendPrecache(worker); }
+                        if (worker.state === 'activated') { worker.removeEventListener('statechange', onState); onActivated(worker); }
                     });
                 } else {
                     const regs = await navigator.serviceWorker.getRegistrations();
@@ -2564,6 +2740,7 @@
                 console.warn('Offline Mode:', e);
             }
             updateOfflineUsage();
+            updateOfflineUpdateUI();
         }
        
         // Panic Key Implementation
@@ -3310,7 +3487,7 @@
               '<strong>Import</strong> restores it, for example on another device. Export before clearing site data.' },
       { page: 'settings', title: 'Offline Mode', target: '#offline-mode-toggle', expand: '.setting-item',
         body: 'Caches Solus MS and every game you open on this device, so games load faster and the ones you have already opened keep working without internet. ' +
-              'Cached games can take anywhere from 0-12GB of storage. <strong>Clear Cache</strong> frees the space any time, and game saves are never touched.' },
+              'Cached games can take anywhere from 0-12GB of storage. <strong>Update All Games</strong> checks cached games for patches (and also runs silently once a day on startup). <strong>Clear Cache</strong> frees the space any time, and game saves are never touched.' },
       { page: 'about', title: 'Themes', target: '#theme-select', expand: '.setting-item',
         require: { sel: '#theme-select', event: 'change', count: 1 },
         body: 'Three looks: <strong>Deep Blue</strong>, <strong>Light</strong> and <strong>Glass</strong>. Pick one and it applies immediately, this card included, and is saved on this device.' },
