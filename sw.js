@@ -78,6 +78,8 @@ self.addEventListener('message', (event) => {
                 } catch (e) {}
             }
         })());
+    } else if (data.type === 'update-games') {
+        event.waitUntil(runUpdateGames(Boolean(data.silent)));
     }
 });
 
@@ -494,4 +496,212 @@ function offlinePage() {
         '<h1>You are offline</h1><p>This page has not been cached yet. Connect to the internet and open it once ' +
         'with Offline Mode on to make it available offline.</p></div></body></html>';
     return new Response(html, { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+}
+
+// ---------- game update checker ----------
+
+const UPDATE_CONCURRENCY = 4;
+let updateGamesPromise = null;
+let updateGamesSilent = true;
+
+async function broadcastToClients(msg) {
+    const clients = await self.clients.matchAll({ includeUncontrolled: true, type: 'window' });
+    for (const c of clients) {
+        try { c.postMessage(msg); } catch (e) {}
+    }
+}
+
+function runUpdateGames(silent) {
+    if (updateGamesPromise) {
+        if (!silent) updateGamesSilent = false;
+        return updateGamesPromise;
+    }
+    updateGamesSilent = silent;
+    updateGamesPromise = updateCachedGames()
+        .catch(() => ({ checked: 0, total: 0, updated: 0, failed: 1, aborted: false, offline: !self.navigator.onLine }))
+        .then(async (result) => {
+            await broadcastToClients(Object.assign({ type: 'update-games-done', silent: updateGamesSilent }, result));
+        })
+        .finally(() => {
+            updateGamesPromise = null;
+        });
+    return updateGamesPromise;
+}
+
+async function fetchWithRetry(url, init) {
+    for (let attempt = 0; ; attempt++) {
+        let res = null, err = null;
+        try { res = await fetch(url, init); } catch (e) { err = e; }
+        if (res && res.status !== 429) return res;
+        if (attempt >= 2 || !self.navigator.onLine || !(await caches.has(SITE_CACHE))) {
+            if (err) throw err;
+            return res;
+        }
+        await new Promise(r => setTimeout(r, 1000 * 2 ** attempt + Math.random() * 500));
+    }
+}
+
+async function checkAndUpdateEntry(gameCache, req) {
+    const urlStr = req.url;
+    let url;
+    try { url = new URL(urlStr); } catch (e) { return 'skipped'; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'skipped';
+
+    const cached = await gameCache.match(req);
+    if (!cached || cached.status === 404) return 'skipped';
+
+    const sameOrigin = url.origin === self.location.origin;
+
+    if (cached.type === 'opaque') {
+        try {
+            const res = await fetchWithRetry(urlStr, { mode: 'no-cors', credentials: 'omit', cache: 'no-cache' });
+            if (cacheable(res)) await putSafe(GAME_CACHE, req, res);
+            return 'unchanged';
+        } catch (e) {
+            return 'failed';
+        }
+    }
+
+    const etag = cached.headers.get('etag');
+    const lastMod = cached.headers.get('last-modified');
+    const cachedLen = cached.headers.get('content-length');
+
+    if (sameOrigin) {
+        const headers = {};
+        if (etag) headers['If-None-Match'] = etag;
+        if (lastMod) headers['If-Modified-Since'] = lastMod;
+        let res;
+        try {
+            res = await fetchWithRetry(urlStr, { headers, cache: 'no-store', credentials: 'same-origin' });
+        } catch (e) {
+            return 'failed';
+        }
+        if (!res) return 'failed';
+        if (res.status === 304) return 'unchanged';
+        if (res.status === 404) return 'unchanged';
+        if (!res.ok || res.redirected) return 'failed';
+        const newEtag = res.headers.get('etag');
+        const newLastMod = res.headers.get('last-modified');
+        const newLen = res.headers.get('content-length');
+        if (etag && newEtag && etag === newEtag) return 'unchanged';
+        if (!etag && lastMod && newLastMod && lastMod === newLastMod && cachedLen && newLen && cachedLen === newLen) {
+            return 'unchanged';
+        }
+        await putSafe(GAME_CACHE, req, res);
+        return 'updated';
+    }
+
+    // Cross-origin: use CORS-safelisted HEAD to avoid preflight and avoid
+    // re-downloading large unchanged assets.
+    let headRes = null;
+    try {
+        headRes = await fetchWithRetry(urlStr, { method: 'HEAD', mode: 'cors', credentials: 'omit', cache: 'no-store' });
+    } catch (e) {
+        return 'failed';
+    }
+    if (!headRes) return 'failed';
+    if (headRes.status === 404) return 'unchanged';
+
+    let needsFetch = false;
+    let fetchCacheMode = 'no-store';
+
+    if (headRes.ok) {
+        const newEtag = headRes.headers.get('etag');
+        const newLastMod = headRes.headers.get('last-modified');
+        const newLen = headRes.headers.get('content-length');
+        if (etag && newEtag) {
+            needsFetch = etag !== newEtag;
+        } else if (lastMod && newLastMod) {
+            needsFetch = lastMod !== newLastMod || (Boolean(cachedLen && newLen) && cachedLen !== newLen);
+        } else if (cachedLen && newLen) {
+            needsFetch = cachedLen !== newLen;
+        } else {
+            needsFetch = true;
+            fetchCacheMode = 'no-cache';
+        }
+    } else if (headRes.status === 405) {
+        needsFetch = true;
+        fetchCacheMode = 'no-cache';
+    } else {
+        return 'failed';
+    }
+
+    if (!needsFetch) return 'unchanged';
+
+    let res;
+    try {
+        res = await fetchWithRetry(urlStr, { mode: 'cors', credentials: 'omit', cache: fetchCacheMode });
+    } catch (e) {
+        return 'failed';
+    }
+    if (!res || !res.ok || res.redirected) return 'failed';
+    await putSafe(GAME_CACHE, req, res);
+    return 'updated';
+}
+
+async function updateCachedGames() {
+    if (!self.navigator.onLine) {
+        return { checked: 0, total: 0, updated: 0, failed: 0, aborted: false, offline: true };
+    }
+    if (!(await caches.has(SITE_CACHE))) {
+        return { checked: 0, total: 0, updated: 0, failed: 0, aborted: true, offline: false };
+    }
+    if (!(await caches.has(GAME_CACHE))) {
+        return { checked: 0, total: 0, updated: 0, failed: 0, aborted: false, offline: false };
+    }
+
+    const gameCache = await caches.open(GAME_CACHE);
+    const keys = await gameCache.keys();
+    const total = keys.length;
+    if (total === 0) {
+        return { checked: 0, total: 0, updated: 0, failed: 0, aborted: false, offline: false };
+    }
+
+    let cursor = 0;
+    let checked = 0;
+    let updated = 0;
+    let failed = 0;
+    let aborted = false;
+    let lastProgressAt = 0;
+
+    await broadcastToClients({
+        type: 'update-games-progress',
+        checked: 0,
+        total,
+        updated: 0,
+        failed: 0,
+        silent: updateGamesSilent
+    });
+
+    async function worker() {
+        while (cursor < keys.length) {
+            if (!self.navigator.onLine || !(await caches.has(SITE_CACHE))) {
+                aborted = true;
+                return;
+            }
+            const req = keys[cursor++];
+            const outcome = await checkAndUpdateEntry(gameCache, req);
+            checked++;
+            if (outcome === 'updated') updated++;
+            else if (outcome === 'failed') failed++;
+
+            const now = Date.now();
+            if (now - lastProgressAt >= 150 || checked === total) {
+                lastProgressAt = now;
+                await broadcastToClients({
+                    type: 'update-games-progress',
+                    checked,
+                    total,
+                    updated,
+                    failed,
+                    silent: updateGamesSilent
+                });
+            }
+        }
+    }
+
+    const poolSize = Math.min(UPDATE_CONCURRENCY, total);
+    await Promise.all(Array.from({ length: poolSize }, () => worker()));
+
+    return { checked, total, updated, failed, aborted, offline: !self.navigator.onLine };
 }
