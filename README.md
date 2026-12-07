@@ -2,8 +2,7 @@
 ### For Contributing Scroll
 
 ### Hitting Rate Limits?
-Run Solus MS mini on your laptop:
-[Download Solus MS](https://github.com/Katsugachi/Solus-MS/releases/download/v4.0.5/Solus-MS-v4.0.5.html)
+Run Solus MS on your laptop locally - scroll down.
 
 ### About
 An open source actively maintained launcher for various programs and games including Hollow Knight, Slope, Minecraft 26.3 etc... <br>
@@ -13,6 +12,8 @@ Credit: bog/aukak and gn-math (bread) for main ports. I made a good few as well 
 **Scroll For Full Site Explanation & Release Log**
 ## Disclaimer & Terms of Use
 This website is intended for personal entertainment use only. I do not endorse the usage of this site outside of home. Users are entirely responsible for complying with their local institution's policies, rules, and network guidelines (including schools, universities, and workplaces). The creators and hosts of this website accept no liability for any disciplinary actions, restricted access, or consequences resulting from unauthorized use during school or work hours. By continuing to use this site, you agree that you are doing so at your own risk and responsibility. 
+
+- Katsu
 
 ## Launch Solus MS In Browser
 [![Launch](https://img.shields.io/badge/Launch-Solus%20MS%20%E2%86%92-blue?style=for-the-badge)](https://katsugachi.github.io/Solus-MS/)
@@ -90,6 +91,8 @@ I thought i would just write some stuff so i can remember when i did what since 
 8/11/26 - Slay The Spire preview re-release <br>
 22/11/26 - Solus MS 4.0.0 - Offline Mode for offline games + faster loading speeds. Crossy Road fixed, Undertale Yellow fixed, Cuphead fixed. Mario Kart DS removed.  <br>
 30/11/26 - Slay The Spire universal release. Celeste Patched Preview release <br>
+7/12/26 - Geometry Dash patch notes: Online mode works now & Progress saves <br>
+
 
 
 
